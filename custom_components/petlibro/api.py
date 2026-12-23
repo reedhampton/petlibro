@@ -22,13 +22,15 @@ from typing import Any, Dict, List, TypeAlias
 from datetime import timedelta
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util.dt import utcnow
+from .const import CONF_API_TOKEN
 from .exceptions import PetLibroAPIError, PetLibroInvalidAuth
-from aiohttp import ClientSession
+from aiohttp import ClientSession, ClientTimeout
 
 import aiohttp
 import uuid  # To generate unique request IDs
 
 JSON: TypeAlias = dict[str, "JSON"] | list["JSON"] | str | int | float | bool | None
+REQUEST_TIMEOUT = ClientTimeout(total=30)
 _LOGGER = getLogger(__name__)
 
 class PetLibroSession:
@@ -41,6 +43,7 @@ class PetLibroSession:
         self.email = email
         self.password = password
         self.region = region
+        self._relogin_lock = asyncio.Lock()
         self.headers = {
             "source": "ANDROID",
             "language": "EN",
@@ -79,9 +82,11 @@ class PetLibroSession:
 
         # Set Content-Type to JSON explicitly
         kwargs["headers"]["Content-Type"] = "application/json"
+        kwargs.setdefault("timeout", REQUEST_TIMEOUT)
 
-        if self.token is not None:
-            kwargs["headers"]["token"] = self.token
+        used_token = self.token
+        if used_token is not None:
+            kwargs["headers"]["token"] = used_token
             _LOGGER.debug("Using token from config entry")
         else:
             _LOGGER.warning("No token available for request. Attempting to log in...")
@@ -124,15 +129,26 @@ class PetLibroSession:
         if data.get("code") == 1009:  # NOT_YET_LOGIN error code
             _LOGGER.debug(f"NOT_YET_LOGIN error occurred for {joined_url}. Trying re-login.")
             # Trigger a re-login and get the new token
-            new_token = await self.re_login()
+            new_token = await self.re_login(failed_token=used_token)
             kwargs["headers"]["token"] = new_token
             _LOGGER.debug(f"Retrying request with new token: {new_token}")
 
             # Retry the request with the new token
             async with self.websession.request(method, joined_url, **kwargs) as retry_resp:
-                retry_data = await retry_resp.json()
+                if retry_resp.status != 200:
+                    raise PetLibroAPIError(f"Retry request failed with status: {retry_resp.status}")
+                try:
+                    retry_data = await retry_resp.json()
+                except Exception as e:
+                    raise PetLibroAPIError(f"Error parsing retry response JSON: {e}")
                 _LOGGER.debug(f"Retry response: {retry_data}")
-                return retry_data.get("data")
+                if not isinstance(retry_data, dict):
+                    raise PetLibroAPIError("Unexpected non-dict retry response.")
+                if retry_data.get("code") == 1102:
+                    raise PetLibroInvalidAuth(f"Code: {retry_data.get('code')}, Message: {retry_data.get('msg')}")
+                if retry_data.get("code") != 0:
+                    raise PetLibroAPIError(f"Code: {retry_data.get('code')}, Message: {retry_data.get('msg')}")
+                return retry_data.get("data") or {}
 
         if data.get("code") == 1102:  # ILLEGAL_PASSWORD error code
             raise PetLibroInvalidAuth(f"Code: {data.get('code')}, Message: {data.get('msg')}")
@@ -142,59 +158,78 @@ class PetLibroSession:
 
         return data.get("data") or {}
 
-    async def re_login(self) -> str:
+    async def re_login(self, failed_token: str | None = None) -> str:
         """Re-login to get a new token when the old one expires."""
-        try:
-            _LOGGER.debug(f"Attempting re-login with email: {self.email} and region: {self.region}")
+        async with self._relogin_lock:
+            if failed_token is not None and self.token and self.token != failed_token:
+                _LOGGER.debug("Token already refreshed by another request; reusing updated token.")
+                return self.token
 
-            async with self.websession.post(
-                urljoin(self.base_url, "/member/auth/login"),
-                json={
-                    "appId": PetLibroAPI.APPID,
-                    "appSn": PetLibroAPI.APPSN,
-                    "country": self.region,
-                    "email": self.email,
-                    "password": PetLibroAPI.hash_password(self.password),
-                    "phoneBrand": "",
-                    "phoneSystemVersion": "",
-                    "timezone": self.headers["timezone"],
-                    "thirdId": None,
-                    "type": None
-                },
-                headers=self.headers
-            ) as response:
-                _LOGGER.debug(f"Re-login response status: {response.status}")
+            try:
+                _LOGGER.debug(f"Attempting re-login with email: {self.email} and region: {self.region}")
 
-                if response.status != 200:
-                    raise PetLibroAPIError(f"Failed to login, status: {response.status}")
+                async with self.websession.post(
+                    urljoin(self.base_url, "/member/auth/login"),
+                    json={
+                        "appId": PetLibroAPI.APPID,
+                        "appSn": PetLibroAPI.APPSN,
+                        "country": self.region,
+                        "email": self.email,
+                        "password": PetLibroAPI.hash_password(self.password),
+                        "phoneBrand": "",
+                        "phoneSystemVersion": "",
+                        "timezone": self.headers["timezone"],
+                        "thirdId": None,
+                        "type": None
+                    },
+                    headers=self.headers,
+                    timeout=REQUEST_TIMEOUT,
+                ) as response:
+                    _LOGGER.debug(f"Re-login response status: {response.status}")
 
-                response_data = await response.json()
-                _LOGGER.debug(f"Re-login response data: {response_data}")
+                    if response.status != 200:
+                        raise PetLibroAPIError(f"Failed to login, status: {response.status}")
 
-                if not isinstance(response_data, dict) or "token" not in response_data.get("data", {}):
-                    raise PetLibroAPIError("Token not found during login.")
+                    response_data = await response.json()
+                    _LOGGER.debug(f"Re-login response data: {response_data}")
 
-                # Get the new token from response data
-                new_token = response_data["data"]["token"]
-                self.token = new_token  # Update the session token
+                    if isinstance(response_data, dict) and response_data.get("code") == 1102:
+                        raise PetLibroInvalidAuth(
+                            f"Code: {response_data.get('code')}, Message: {response_data.get('msg')}"
+                        )
 
-                # Save the new token in the config entry
-                if hasattr(self, 'api') and self.api.hass and self.api.config_entry:
-                    _LOGGER.debug(f"Saving new token to config entry: {self.token}")
-                    self.api.hass.config_entries.async_update_entry(
-                        self.api.config_entry,
-                        data={**self.api.config_entry.data, "token": self.token}
-                    )
+                    if (
+                        not isinstance(response_data, dict)
+                        or not isinstance(response_data.get("data"), dict)
+                        or "token" not in response_data["data"]
+                    ):
+                        raise PetLibroAPIError("Token not found during login.")
 
-                return new_token
+                    # Get the new token from response data
+                    new_token = response_data["data"]["token"]
+                    self.token = new_token  # Update the session token
 
-        except aiohttp.ClientError as e:
-            _LOGGER.error(f"Re-login failed due to a client error: {e}")
-            raise PetLibroAPIError(f"Client error during re-login: {e}")
+                    # Save the new token in the config entry
+                    if hasattr(self, 'api') and self.api.hass and self.api.config_entry:
+                        self.api.token = self.token
+                        _LOGGER.debug(f"Saving new token to config entry: {self.token}")
+                        self.api.hass.config_entries.async_update_entry(
+                            self.api.config_entry,
+                            data={**self.api.config_entry.data, CONF_API_TOKEN: self.token}
+                        )
 
-        except Exception as e:
-            _LOGGER.error(f"Re-login attempt failed due to an unexpected error: {e}")
-            raise PetLibroAPIError(f"Unexpected error during re-login: {e}")
+                    return new_token
+
+            except PetLibroAPIError:
+                raise
+
+            except aiohttp.ClientError as e:
+                _LOGGER.error(f"Re-login failed due to a client error: {e}")
+                raise PetLibroAPIError(f"Client error during re-login: {e}")
+
+            except Exception as e:
+                _LOGGER.error(f"Re-login attempt failed due to an unexpected error: {e}")
+                raise PetLibroAPIError(f"Unexpected error during re-login: {e}")
 
 class PetLibroAPI:
     """PetLibro API class"""
@@ -219,10 +254,13 @@ class PetLibroAPI:
         # Inject the API reference into the session for token saving
         self.session.api = self
 
-        # Load the saved token if available
-        if config_entry and "token" in config_entry.data:
-            self.token = config_entry.data["token"]
-            _LOGGER.debug(f"Loaded saved token: {self.token}")
+        # Load the saved token if available (support legacy "token" key as fallback)
+        if config_entry:
+            saved_token = config_entry.data.get(CONF_API_TOKEN) or config_entry.data.get("token")
+            if saved_token:
+                self.token = saved_token
+                self.session.token = saved_token
+                _LOGGER.debug(f"Loaded saved token: {self.token}")
 
         self._last_api_call_times = {}  # To store last call time per device
         self._cached_responses = {}  # To store cached responses for short periods
