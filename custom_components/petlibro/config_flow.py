@@ -40,11 +40,13 @@ from .member import Member
 
 _LOGGER = logging.getLogger(__name__)
 
+PASSWORD_SELECTOR = selector({"text": {"type": "password"}})
+
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_REGION): vol.In(["US"]),
         vol.Required(CONF_EMAIL): str,
-        vol.Required(CONF_PASSWORD): str,
+        vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR,
     }
 )
 
@@ -136,7 +138,7 @@ class PetlibroConfigFlow(ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR}),
             description_placeholders={CONF_EMAIL: self.email, CONF_REGION: self.region},
             errors=errors,
         )
@@ -170,7 +172,7 @@ class PetlibroConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="reconfigure",
             data_schema=vol.Schema({
                 vol.Required(CONF_EMAIL, default=entry.data.get(CONF_EMAIL, "")): str,
-                vol.Required(CONF_PASSWORD): str,
+                vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR,
             }),
             errors=errors,
         )
@@ -427,7 +429,7 @@ class PetlibroOptionsFlow(OptionsFlow):
             step_id="change_credentials",
             data_schema=vol.Schema({
                 vol.Required(CONF_EMAIL, default=self.entry.data.get(CONF_EMAIL, "")): str,
-                vol.Required(CONF_PASSWORD): str,
+                vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR,
             }),
             errors=errors,
         )
