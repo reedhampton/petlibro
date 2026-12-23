@@ -123,8 +123,9 @@ class PetLibroUpdateEntity(PetLibroEntity[_DeviceT], UpdateEntity):
 
     @property
     def available(self) -> bool:
-        _LOGGER.debug("[UpdateEntity] available returning: True")
-        return True
+        is_available = super().available and getattr(self.device, "online", True)
+        _LOGGER.debug("[UpdateEntity] available returning: %s", is_available)
+        return is_available
 
     async def async_release_notes(self) -> str | None:
         # Return detailed notes or just reuse summary

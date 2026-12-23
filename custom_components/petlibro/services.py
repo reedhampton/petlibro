@@ -4,11 +4,13 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import voluptuous as vol
+
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import config_validation as cv, device_registry as dr
 
-from .const import DOMAIN
+from .const import DEFAULT_MAX_FEED_PORTIONS, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,6 +33,64 @@ _DAYS      = "days"
 _SOUND     = "sound"
 _ENABLE    = "enable"
 _SKIP      = "skip"
+
+_PLAN_ID_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=1))
+_PORTIONS_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=1, max=DEFAULT_MAX_FEED_PORTIONS))
+_TIME_SCHEMA = vol.All(cv.string, vol.Match(r"^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$"))
+_DAYS_SCHEMA = vol.All(cv.ensure_list, [vol.All(vol.Coerce(int), vol.Range(min=1, max=7))])
+
+SCHEMA_EDIT_FEEDING_PLAN = vol.Schema(
+    {
+        vol.Required(_DEVICE_ID): cv.string,
+        vol.Required(_PLAN_ID): _PLAN_ID_SCHEMA,
+        vol.Optional(_TIME): _TIME_SCHEMA,
+        vol.Optional(_PORTIONS): _PORTIONS_SCHEMA,
+        vol.Optional(_LABEL): cv.string,
+        vol.Optional(_DAYS): _DAYS_SCHEMA,
+        vol.Optional(_SOUND): cv.boolean,
+    }
+)
+
+SCHEMA_ADD_FEEDING_PLAN = vol.Schema(
+    {
+        vol.Required(_DEVICE_ID): cv.string,
+        vol.Required(_TIME): _TIME_SCHEMA,
+        vol.Required(_PORTIONS): _PORTIONS_SCHEMA,
+        vol.Optional(_LABEL, default=""): cv.string,
+        vol.Optional(_DAYS, default=[]): _DAYS_SCHEMA,
+        vol.Optional(_SOUND, default=False): cv.boolean,
+    }
+)
+
+SCHEMA_TOGGLE_FEEDING_PLAN = vol.Schema(
+    {
+        vol.Required(_DEVICE_ID): cv.string,
+        vol.Required(_PLAN_ID): _PLAN_ID_SCHEMA,
+        vol.Required(_ENABLE): cv.boolean,
+    }
+)
+
+SCHEMA_SKIP_FEEDING_PLAN = vol.Schema(
+    {
+        vol.Required(_DEVICE_ID): cv.string,
+        vol.Required(_PLAN_ID): _PLAN_ID_SCHEMA,
+        vol.Required(_SKIP): cv.boolean,
+    }
+)
+
+SCHEMA_DELETE_FEEDING_PLAN = vol.Schema(
+    {
+        vol.Required(_DEVICE_ID): cv.string,
+        vol.Required(_PLAN_ID): _PLAN_ID_SCHEMA,
+    }
+)
+
+SCHEMA_TOGGLE_SCHEDULE = vol.Schema(
+    {
+        vol.Required(_DEVICE_ID): cv.string,
+        vol.Required(_ENABLE): cv.boolean,
+    }
+)
 
 
 def _get_feeder(hass: HomeAssistant, device_id: str):
@@ -107,7 +167,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         await device.refresh()
         _LOGGER.debug("Edited feeding plan %d on %s", plan_id, device.name)
 
-    hass.services.async_register(DOMAIN, SERVICE_EDIT_FEEDING_PLAN, handle_edit_feeding_plan)
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_EDIT_FEEDING_PLAN,
+        handle_edit_feeding_plan,
+        schema=SCHEMA_EDIT_FEEDING_PLAN,
+    )
 
     # ------------------------------------------------------------------
     # add_feeding_plan
@@ -132,7 +197,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         await device.refresh()
         _LOGGER.debug("Added new feeding plan on %s", device.name)
 
-    hass.services.async_register(DOMAIN, SERVICE_ADD_FEEDING_PLAN, handle_add_feeding_plan)
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_ADD_FEEDING_PLAN,
+        handle_add_feeding_plan,
+        schema=SCHEMA_ADD_FEEDING_PLAN,
+    )
 
     # ------------------------------------------------------------------
     # toggle_feeding_plan  (enable / disable a single plan)
@@ -156,7 +226,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         await device.refresh()
         _LOGGER.debug("Toggled plan %d to %s on %s", plan_id, enable, device.name)
 
-    hass.services.async_register(DOMAIN, SERVICE_TOGGLE_FEEDING_PLAN, handle_toggle_feeding_plan)
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_TOGGLE_FEEDING_PLAN,
+        handle_toggle_feeding_plan,
+        schema=SCHEMA_TOGGLE_FEEDING_PLAN,
+    )
 
     # ------------------------------------------------------------------
     # skip_feeding_plan  (skip / un-skip a single plan for today)
@@ -166,11 +241,29 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         plan_id: int = call.data[_PLAN_ID]
         skip: bool = call.data[_SKIP]
 
+        today_data = getattr(device, "feeding_plan_today_data", None) or {}
+        today_plans = today_data.get("plans", []) if isinstance(today_data, dict) else []
+        in_schedule = str(plan_id) in device.feeding_plan_data
+        in_today = any(
+            isinstance(plan, dict) and plan.get("planId") == plan_id
+            for plan in today_plans
+        )
+        if not (in_schedule or in_today):
+            raise ServiceValidationError(
+                f"Plan ID {plan_id} not found on {device.name}. "
+                "Check Today's Feeding Schedule attributes for valid plan IDs."
+            )
+
         await device.api.feeding_plan_today_skip(device.serial, plan_id, skip=skip)
         await device.refresh()
         _LOGGER.debug("Set skip=%s for plan %d on %s", skip, plan_id, device.name)
 
-    hass.services.async_register(DOMAIN, SERVICE_SKIP_FEEDING_PLAN, handle_skip_feeding_plan)
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SKIP_FEEDING_PLAN,
+        handle_skip_feeding_plan,
+        schema=SCHEMA_SKIP_FEEDING_PLAN,
+    )
 
     # ------------------------------------------------------------------
     # delete_feeding_plan  (permanently remove a plan)
@@ -190,7 +283,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         await device.refresh()
         _LOGGER.debug("Deleted plan %d on %s", plan_id, device.name)
 
-    hass.services.async_register(DOMAIN, SERVICE_DELETE_FEEDING_PLAN, handle_delete_feeding_plan)
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_DELETE_FEEDING_PLAN,
+        handle_delete_feeding_plan,
+        schema=SCHEMA_DELETE_FEEDING_PLAN,
+    )
 
     # ------------------------------------------------------------------
     # toggle_feeding_schedule  (enable / disable the entire schedule)
@@ -203,7 +301,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         await device.refresh()
         _LOGGER.debug("Toggled entire feeding schedule to %s on %s", enable, device.name)
 
-    hass.services.async_register(DOMAIN, SERVICE_TOGGLE_FEEDING_SCHEDULE, handle_toggle_feeding_schedule)
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_TOGGLE_FEEDING_SCHEDULE,
+        handle_toggle_feeding_schedule,
+        schema=SCHEMA_TOGGLE_SCHEDULE,
+    )
 
     # ------------------------------------------------------------------
     # toggle_today_feeding_schedule  (enable / disable all of today's feeds)
@@ -216,7 +319,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         await device.refresh()
         _LOGGER.debug("Toggled today's schedule to %s on %s", enable, device.name)
 
-    hass.services.async_register(DOMAIN, SERVICE_TOGGLE_TODAY_SCHEDULE, handle_toggle_today_schedule)
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_TOGGLE_TODAY_SCHEDULE,
+        handle_toggle_today_schedule,
+        schema=SCHEMA_TOGGLE_SCHEDULE,
+    )
 
     _LOGGER.debug("PETLIBRO feeding plan services registered.")
 

@@ -1,5 +1,5 @@
-import ast
-from zoneinfo import ZoneInfo
+import json
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiohttp
 
 from typing import cast
@@ -297,12 +297,44 @@ class GranarySmartFeeder(Device):  # Inherit directly from Device
             
             if not (feed.get("id") and feed.get("enable") and ":" in feed.get("executionTime", "")):
                 continue
-                
-            timezone = ZoneInfo(feed.get("timezone", "UTC"))
-            repeat_days = ast.literal_eval(feed.get("repeatDay", ""))
+
+            tz_name = feed.get("timezone") or "UTC"
+            try:
+                timezone = ZoneInfo(tz_name)
+            except ZoneInfoNotFoundError:
+                _LOGGER.warning("Unknown timezone %r for feed %s; falling back to UTC", tz_name, feed.get("id"))
+                timezone = ZoneInfo("UTC")
+
+            raw_repeat = feed.get("repeatDay", "[]")
+            if isinstance(raw_repeat, list):
+                parsed_repeat = raw_repeat
+            elif isinstance(raw_repeat, str) and raw_repeat.strip():
+                try:
+                    parsed_repeat = json.loads(raw_repeat)
+                except (json.JSONDecodeError, TypeError):
+                    _LOGGER.warning("Invalid repeatDay value %r for feed %s", raw_repeat, feed.get("id"))
+                    continue
+                if not isinstance(parsed_repeat, list):
+                    continue
+            else:
+                parsed_repeat = []
+            repeat_days = [
+                d for d in parsed_repeat
+                if not isinstance(d, bool) and isinstance(d, int) and 1 <= d <= 7
+            ]
+            if parsed_repeat and not repeat_days:
+                continue
+
             now_local = now_utc.astimezone(timezone)
-            hour, minute = map(int, feed["executionTime"].split(":"))
-            
+            try:
+                time_parts = feed["executionTime"].split(":")
+                hour, minute = int(time_parts[0]), int(time_parts[1])
+                if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                    continue
+            except (ValueError, IndexError):
+                continue
+
+            candidate_dt_local = None
             if not repeat_days:
                 plan_dt_local = datetime.combine(now_local.date(), time(hour, minute), timezone)
                 if plan_dt_local > now_local:
