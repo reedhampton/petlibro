@@ -9,7 +9,9 @@ from logging import getLogger
 from pathlib import Path
 import sys
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
+
+from aiohttp import ClientTimeout
 
 from homeassistant.util.dt import utcnow
 from homeassistant.const import (
@@ -55,6 +57,23 @@ from ..member import Member
 from . import Pet
 
 _LOGGER = getLogger(__name__)
+
+_AVATAR_TIMEOUT = ClientTimeout(total=15)
+_MAX_AVATAR_BYTES = 5 * 1024 * 1024
+_MAX_AVATAR_REDIRECTS = 3
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _is_trusted_petlibro_url(url: str) -> bool:
+    """Return True if url is an HTTPS URL on petlibro.com or a subdomain."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (
+        host == "petlibro.com" or host.endswith(".petlibro.com")
+    )
 
 
 # Base Entity ------------------
@@ -461,25 +480,65 @@ class PL_PetImageEntity(PL_PetEntity, ImageEntity):
             self.hass.async_create_task(self._async_update_avatar(url))
         super()._handle_coordinator_update()
 
+    async def _async_fetch_avatar_bytes(self, url: str) -> bytes | None:
+        """Fetch avatar bytes while validating redirects, timeout, and size."""
+        current_url = url
+        for hop in range(_MAX_AVATAR_REDIRECTS + 1):
+            if not _is_trusted_petlibro_url(current_url):
+                _LOGGER.warning(
+                    "Avatar URL blocked (not a trusted petlibro.com HTTPS URL): %s",
+                    current_url,
+                )
+                return None
+
+            async with self.api.session.websession.get(
+                current_url,
+                allow_redirects=False,
+                timeout=_AVATAR_TIMEOUT,
+            ) as resp:
+                if resp.status in _REDIRECT_STATUSES:
+                    location = resp.headers.get("Location")
+                    if not location or hop >= _MAX_AVATAR_REDIRECTS:
+                        _LOGGER.warning("Avatar URL redirect limit or empty Location for %s", current_url)
+                        return None
+                    current_url = urljoin(current_url, location)
+                    continue
+
+                if resp.status != 200:
+                    return None
+
+                content_length = resp.headers.get("Content-Length")
+                if content_length is not None:
+                    try:
+                        if int(content_length) > _MAX_AVATAR_BYTES:
+                            _LOGGER.warning(
+                                "Avatar response too large (%s bytes) for %s",
+                                content_length,
+                                current_url,
+                            )
+                            return None
+                    except ValueError:
+                        pass
+
+                chunks = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    chunks.extend(chunk)
+                    if len(chunks) > _MAX_AVATAR_BYTES:
+                        _LOGGER.warning(
+                            "Avatar download exceeded %d bytes for %s",
+                            _MAX_AVATAR_BYTES,
+                            current_url,
+                        )
+                        return None
+                return bytes(chunks)
+        return None
+
     async def _async_update_avatar(self, url: str | None) -> None:
         """Fetch avatar bytes and update image state."""
         image_bytes = None
         try:
             if url:
-                try:
-                    parsed = urlparse(url)
-                    host = parsed.hostname or ""
-                    allowed = parsed.scheme == "https" and (
-                        host == "petlibro.com" or host.endswith(".petlibro.com")
-                    )
-                except Exception:
-                    allowed = False
-                if not allowed:
-                    _LOGGER.warning("Avatar URL blocked (not a trusted petlibro.com HTTPS URL): %s", url)
-                else:
-                    async with self.api.session.websession.get(url) as resp:
-                        if resp.status == 200:
-                            image_bytes = await resp.read()
+                image_bytes = await self._async_fetch_avatar_bytes(url)
             if not image_bytes:
                 path = (
                     Path(self.hass.config.config_dir)
