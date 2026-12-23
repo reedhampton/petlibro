@@ -5,7 +5,8 @@ from collections.abc import Mapping
 import sys
 from typing import Any
 from datetime import datetime, timedelta
-from .const import UPDATE_INTERVAL_SECONDS
+from urllib.parse import urlsplit, urlunsplit
+from .const import CONF_CAMERA_STREAM_URL, UPDATE_INTERVAL_SECONDS
 from homeassistant.core import HomeAssistant
 from homeassistant.const import CONF_REGION, CONF_API_TOKEN
 from homeassistant.config_entries import ConfigEntry
@@ -419,7 +420,20 @@ class PetLibroHub:
             self.entry,
             options={**self.entry.options, **new_options},
         )
-        _LOGGER.debug(f"Config entry options updated with: {new_options}")
+        logged = dict(new_options)
+        stream_url = logged.get(CONF_CAMERA_STREAM_URL)
+        if isinstance(stream_url, str) and stream_url:
+            try:
+                parts = urlsplit(stream_url)
+                if parts.username is not None or parts.password is not None:
+                    host = f"[{parts.hostname}]" if parts.hostname and ":" in parts.hostname else (parts.hostname or "")
+                    netloc = f"[REDACTED]@{host}" + (f":{parts.port}" if parts.port is not None else "")
+                    logged[CONF_CAMERA_STREAM_URL] = urlunsplit(
+                        (parts.scheme, netloc, parts.path, parts.query, parts.fragment)
+                    )
+            except ValueError:
+                logged[CONF_CAMERA_STREAM_URL] = "[REDACTED]"
+        _LOGGER.debug("Config entry options updated with: %s", logged)
 
     async def async_refresh(self, force_member: bool = False) -> None:
         """Force a manual data refresh if enough time has passed.

@@ -30,6 +30,21 @@ import uuid  # To generate unique request IDs
 
 JSON: TypeAlias = dict[str, "JSON"] | list["JSON"] | str | int | float | bool | None
 _LOGGER = getLogger(__name__)
+_SENSITIVE_LOG_KEYS = frozenset(
+    {"token", "usertoken", "cameraauthinfo", "password", "authorization"}
+)
+
+
+def _redact_sensitive(value: Any) -> Any:
+    """Recursively mask sensitive keys before writing API payloads to logs."""
+    if isinstance(value, dict):
+        return {
+            k: "[REDACTED]" if isinstance(k, str) and k.lower() in _SENSITIVE_LOG_KEYS else _redact_sensitive(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_sensitive(item) for item in value]
+    return value
 
 class PetLibroSession:
     """PetLibro AIOHTTP session"""
@@ -111,7 +126,7 @@ class PetLibroSession:
                 except Exception as e:
                     raise PetLibroAPIError(f"Error parsing response JSON: {e}")
 
-                _LOGGER.debug(f"Response data: {data}")
+                _LOGGER.debug("Response data: %s", _redact_sensitive(data))
 
                 if resp.status != 200:
                     raise PetLibroAPIError(f"Request failed with status: {resp.status}")
@@ -126,12 +141,12 @@ class PetLibroSession:
             # Trigger a re-login and get the new token
             new_token = await self.re_login()
             kwargs["headers"]["token"] = new_token
-            _LOGGER.debug(f"Retrying request with new token: {new_token}")
+            _LOGGER.debug("Retrying request with refreshed token")
 
             # Retry the request with the new token
             async with self.websession.request(method, joined_url, **kwargs) as retry_resp:
                 retry_data = await retry_resp.json()
-                _LOGGER.debug(f"Retry response: {retry_data}")
+                _LOGGER.debug("Retry response: %s", _redact_sensitive(retry_data))
                 return retry_data.get("data")
 
         if data.get("code") == 1102:  # ILLEGAL_PASSWORD error code
@@ -169,7 +184,7 @@ class PetLibroSession:
                     raise PetLibroAPIError(f"Failed to login, status: {response.status}")
 
                 response_data = await response.json()
-                _LOGGER.debug(f"Re-login response data: {response_data}")
+                _LOGGER.debug("Re-login response data: %s", _redact_sensitive(response_data))
 
                 if not isinstance(response_data, dict) or "token" not in response_data.get("data", {}):
                     raise PetLibroAPIError("Token not found during login.")
@@ -180,7 +195,7 @@ class PetLibroSession:
 
                 # Save the new token in the config entry
                 if hasattr(self, 'api') and self.api.hass and self.api.config_entry:
-                    _LOGGER.debug(f"Saving new token to config entry: {self.token}")
+                    _LOGGER.debug("Saving refreshed token to config entry")
                     self.api.hass.config_entries.async_update_entry(
                         self.api.config_entry,
                         data={**self.api.config_entry.data, "token": self.token}
@@ -222,7 +237,7 @@ class PetLibroAPI:
         # Load the saved token if available
         if config_entry and "token" in config_entry.data:
             self.token = config_entry.data["token"]
-            _LOGGER.debug(f"Loaded saved token: {self.token}")
+            _LOGGER.debug("Loaded saved token from config entry")
 
         self._last_api_call_times = {}  # To store last call time per device
         self._cached_responses = {}  # To store cached responses for short periods
@@ -256,7 +271,7 @@ class PetLibroAPI:
             })
 
             if not isinstance(data, dict) or "token" not in data or not isinstance(data["token"], str):
-                _LOGGER.error("No token found during login. Response data: %s", data)
+                _LOGGER.error("No token found during login. Response data: %s", _redact_sensitive(data))
                 raise PetLibroAPIError("No token found during login.")
 
             self.session.token = data["token"]

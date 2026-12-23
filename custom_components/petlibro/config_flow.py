@@ -7,6 +7,7 @@ from enum import Enum
 import logging
 from typing import Any
 from types import MappingProxyType
+from urllib.parse import urlsplit, urlunsplit
 
 import voluptuous as vol
 
@@ -39,6 +40,31 @@ from .hub import PetLibroHub
 from .member import Member
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _redact_url_credentials(url: str) -> str:
+    """Mask embedded username/password in a URL before logging."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "[REDACTED]"
+    if parts.username is None and parts.password is None:
+        return url
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"[REDACTED]@{host}"
+    if parts.port is not None:
+        netloc = f"{netloc}:{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _redact_options(options: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of options with any URL credentials masked for logging."""
+    redacted = dict(options)
+    if isinstance(redacted.get(CONF_CAMERA_STREAM_URL), str) and redacted[CONF_CAMERA_STREAM_URL]:
+        redacted[CONF_CAMERA_STREAM_URL] = _redact_url_credentials(redacted[CONF_CAMERA_STREAM_URL])
+    return redacted
 
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
@@ -272,7 +298,7 @@ class PetlibroOptionsFlow(OptionsFlow):
 
             # --- Update options
             self.hub.update_options(updates)
-            _LOGGER.debug("Updated integration settings: %s", updates)
+            _LOGGER.debug("Updated integration settings: %s", _redact_options(updates))
             
             abort_messages = [self.get_common_translation("settings_updated", "Settings updated")]
             auto_reload = manual_reload = False
